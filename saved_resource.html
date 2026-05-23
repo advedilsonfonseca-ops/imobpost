@@ -1,0 +1,1239 @@
+<!DOCTYPE html>
+<!-- saved from url=(0012)about:srcdoc -->
+<html lang="pt-BR"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures (htmlToImage undefined) and toPng errors
+            // so the parent always gets a response instead of hanging forever.
+            try {
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              window.parent.postMessage({
+                type: 'screenshotData',
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#1a6b3c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="ImobPost AI">
+<link rel="manifest" id="manifest-link" href="blob-request://blob-1779555251112-0.22974712883392823">
+<link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;600;700&amp;family=Plus+Jakarta+Sans:wght@300;400;500;600;700&amp;display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<title>ImobPost AI</title>
+<style>
+:root{--green:#1a6b3c;--green2:#22884d;--green-light:#e8f5ee;--green-mid:#c8e8d4;--gold:#c9a84c;--gold2:#e8c96a;--gold-light:#fdf8ed;--white:#ffffff;--off:#f8f9f7;--text:#1a2e1f;--text2:#4a6b52;--muted:#8fa89a;--border:rgba(26,107,60,0.1);--border2:rgba(26,107,60,0.2);--danger:#dc3545;--safe-top:env(safe-area-inset-top);--safe-bottom:env(safe-area-inset-bottom);--shadow:0 2px 20px rgba(26,107,60,0.08);}
+*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+html,body{height:100%;overflow:hidden;}
+body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--off);color:var(--text);height:100dvh;}
+::-webkit-scrollbar{width:3px;}::-webkit-scrollbar-thumb{background:var(--green-mid);border-radius:3px;}
+@keyframes fadeUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+@keyframes bounce{0%,80%,100%{transform:translateY(0)}40%{transform:translateY(-6px)}}
+#app{display:flex;flex-direction:column;height:100dvh;padding-top:var(--safe-top);}
+#topbar{height:56px;background:var(--white);border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 16px;gap:10px;flex-shrink:0;box-shadow:var(--shadow);}
+.tlogo{width:30px;height:30px;background:linear-gradient(135deg,var(--green),var(--green2));border-radius:8px;display:flex;align-items:center;justify-content:center;}
+.tlogo svg{width:16px;height:16px;fill:var(--gold2);}
+#topbar-title{font-family:'Playfair Display',serif;font-weight:700;font-size:17px;flex:1;color:var(--text);}
+#topbar-title span{color:var(--green);}
+.uchip{display:flex;align-items:center;gap:6px;background:var(--green-light);border:1px solid var(--border2);border-radius:20px;padding:4px 10px 4px 4px;cursor:pointer;}
+.uav{width:24px;height:24px;border-radius:50%;background:linear-gradient(135deg,var(--green),var(--gold));display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:700;color:#fff;}
+.uchip span{font-size:11.5px;color:var(--green);font-weight:600;}
+#content{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;}
+#bottom-nav{height:calc(60px + var(--safe-bottom));background:var(--white);border-top:1px solid var(--border);display:flex;align-items:flex-start;padding-top:7px;flex-shrink:0;box-shadow:0 -2px 16px rgba(26,107,60,.06);}
+.ntab{flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;cursor:pointer;border:none;background:none;transition:all .2s;padding:2px 0;}
+.ntab .ico{width:24px;height:24px;border-radius:7px;display:flex;align-items:center;justify-content:center;transition:all .2s;}
+.ntab .ico svg{width:17px;height:17px;stroke:var(--muted);fill:none;stroke-width:1.8;transition:all .2s;}
+.ntab .lbl{font-size:10px;color:var(--muted);font-weight:500;}
+.ntab.active .ico{background:var(--green-light);}
+.ntab.active .ico svg{stroke:var(--green);}
+.ntab.active .lbl{color:var(--green);font-weight:700;}
+.page{display:none;} .page.active{display:block;animation:fadeUp .25s ease both;}
+.hero{background:linear-gradient(135deg,var(--green),var(--green2));padding:22px 18px 20px;position:relative;overflow:hidden;}
+.hero::after{content:'';position:absolute;top:-20px;right:-20px;width:100px;height:100px;border-radius:50%;background:rgba(201,168,76,.12);}
+.hero-h{font-family:'Playfair Display',serif;font-weight:700;font-size:21px;color:#fff;position:relative;z-index:1;}
+.hero-s{font-size:13px;color:rgba(255,255,255,.72);margin-top:3px;position:relative;z-index:1;}
+.gold-txt{color:var(--gold2);font-weight:700;}
+.mgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:16px 16px 0;}
+.mcard{background:var(--white);border-radius:14px;padding:14px;box-shadow:var(--shadow);border:1px solid var(--border);}
+.mico{width:34px;height:34px;border-radius:9px;display:flex;align-items:center;justify-content:center;margin-bottom:8px;font-size:17px;}
+.mval{font-family:'Playfair Display',serif;font-weight:700;font-size:26px;line-height:1;}
+.mlbl{font-size:11px;color:var(--muted);margin-top:3px;font-weight:500;}
+.sec{padding:14px 16px 0;}
+.sec-hdr{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;}
+.sec-ttl{font-family:'Playfair Display',serif;font-weight:700;font-size:15px;}
+.sec-lnk{font-size:12.5px;color:var(--green);font-weight:600;cursor:pointer;}
+.pcard{background:var(--white);border-radius:14px;overflow:hidden;box-shadow:var(--shadow);border:1px solid var(--border);margin-bottom:12px;}
+.pimg-wrap{width:100%;height:155px;object-fit:cover;background:linear-gradient(135deg,var(--green-light),var(--green-mid));display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:12px;position:relative;}
+.pbody{padding:14px;}
+.pttl{font-family:'Playfair Display',serif;font-weight:700;font-size:14px;margin-bottom:2px;}
+.psub{font-size:12px;color:var(--muted);margin-bottom:8px;font-weight:500;}
+.pline{width:28px;height:2px;background:var(--gold);border-radius:1px;margin:5px 0 8px;}
+.pprice{font-family:'Playfair Display',serif;font-weight:700;font-size:18px;color:var(--green);}
+.badge{display:inline-flex;align-items:center;padding:2px 9px;border-radius:20px;font-size:11px;font-weight:600;}
+.bg{background:var(--green-light);color:var(--green);}
+.bo{background:var(--gold-light);color:#a07820;}
+.bb{background:#e8f0fe;color:#1a73e8;}
+.bgr{background:#f1f3f4;color:#5f6368;}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:11px 18px;border-radius:11px;font-size:13.5px;font-weight:600;cursor:pointer;border:none;transition:all .2s;font-family:'Plus Jakarta Sans',sans-serif;}
+.btn-p{background:linear-gradient(135deg,var(--green),var(--green2));color:#fff;box-shadow:0 4px 14px rgba(26,107,60,.25);}
+.btn-p:active{transform:scale(.97);}
+.btn-s{background:var(--white);color:var(--green);border:1.5px solid var(--border2);}
+.btn-g{background:linear-gradient(135deg,var(--gold),var(--gold2));color:#fff;box-shadow:0 4px 14px rgba(201,168,76,.25);}
+.btn-d{background:#fce8e6;color:var(--danger);border:1px solid rgba(220,53,69,.2);}
+.btn-sm{padding:7px 13px;font-size:12px;border-radius:9px;}
+.btn-fw{width:100%;}
+.fg{margin-bottom:13px;}
+.fg label{display:block;font-size:11.5px;color:var(--text2);font-weight:600;margin-bottom:5px;text-transform:uppercase;letter-spacing:.4px;}
+.fg input,.fg select,.fg textarea{width:100%;background:var(--off);border:1.5px solid var(--border2);border-radius:11px;padding:11px 13px;color:var(--text);font-family:'Plus Jakarta Sans',sans-serif;font-size:14px;outline:none;transition:all .2s;}
+.fg input:focus,.fg select:focus,.fg textarea:focus{border-color:var(--green);background:#fff;box-shadow:0 0 0 3px rgba(26,107,60,.07);}
+.fg textarea{resize:none;min-height:85px;line-height:1.6;}
+.fr2{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+.pgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-bottom:12px;}
+.pbtn{padding:11px 4px;border-radius:11px;border:1.5px solid var(--border2);background:var(--white);cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;font-size:11px;color:var(--muted);transition:all .2s;font-weight:500;}
+.pbtn.sel{border-color:var(--green);background:var(--green-light);color:var(--green);font-weight:700;}
+.tgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-bottom:12px;}
+.tbtn{padding:9px 4px;border-radius:9px;border:1.5px solid var(--border2);background:var(--white);cursor:pointer;font-size:12px;color:var(--muted);text-align:center;transition:all .2s;font-weight:500;}
+.tbtn.sel{border-color:var(--gold);background:var(--gold-light);color:#a07820;font-weight:700;}
+.pout{background:var(--white);border:1.5px solid var(--border2);border-radius:13px;padding:15px;min-height:120px;font-size:13.5px;line-height:1.75;color:var(--muted);font-style:italic;white-space:pre-wrap;}
+.pout.filled{color:var(--text);font-style:normal;}
+.ldots{display:flex;gap:5px;padding:14px 0;}
+.ldots span{width:8px;height:8px;border-radius:50%;background:var(--green);animation:bounce .8s ease-in-out infinite;}
+.ldots span:nth-child(2){animation-delay:.16s;} .ldots span:nth-child(3){animation-delay:.32s;}
+.litem{display:flex;align-items:center;gap:11px;padding:12px 0;border-bottom:1px solid var(--border);}
+.litem:last-child{border-bottom:none;}
+.lav{width:38px;height:38px;border-radius:11px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:#fff;flex-shrink:0;}
+.card{background:var(--white);border-radius:14px;padding:16px;box-shadow:var(--shadow);border:1px solid var(--border);margin-bottom:12px;}
+.cttl{font-family:'Playfair Display',serif;font-weight:700;font-size:14px;margin-bottom:13px;}
+.movl{position:fixed;inset:0;background:rgba(0,0,0,.45);backdrop-filter:blur(8px);z-index:200;display:none;align-items:flex-end;justify-content:center;}
+.movl.open{display:flex;}
+.msheet{background:var(--white);border-radius:22px 22px 0 0;width:100%;max-height:92dvh;overflow-y:auto;padding:18px 16px calc(18px + var(--safe-bottom));animation:slideUp .3s cubic-bezier(.16,1,.3,1);}
+@keyframes slideUp{from{transform:translateY(100%)}to{transform:translateY(0)}}
+.mhandle{width:38px;height:4px;background:var(--green-mid);border-radius:2px;margin:0 auto 18px;}
+.mttl{font-family:'Playfair Display',serif;font-weight:700;font-size:17px;margin-bottom:18px;}
+#notif{position:fixed;bottom:calc(72px + var(--safe-bottom));left:50%;transform:translateX(-50%) translateY(60px);background:var(--text);border-radius:11px;padding:11px 18px;font-size:13px;font-weight:600;color:#fff;z-index:500;display:flex;align-items:center;gap:8px;box-shadow:0 6px 24px rgba(0,0,0,.2);opacity:0;transition:all .3s;white-space:nowrap;}
+#notif.show{transform:translateX(-50%) translateY(0);opacity:1;}
+#auth-screen{position:fixed;inset:0;background:var(--white);z-index:300;display:flex;flex-direction:column;overflow-y:auto;padding:calc(40px + var(--safe-top)) 22px calc(36px + var(--safe-bottom));}
+.auth-logo{width:62px;height:62px;background:linear-gradient(135deg,var(--green),var(--green2));border-radius:17px;display:flex;align-items:center;justify-content:center;margin:0 auto 14px;box-shadow:0 8px 24px rgba(26,107,60,.28);}
+.auth-logo svg{width:32px;height:32px;fill:var(--gold2);}
+.auth-h1{font-family:'Playfair Display',serif;font-weight:700;font-size:25px;text-align:center;margin-bottom:5px;}
+.auth-h1 span{color:var(--green);}
+.errmsg{background:#fce8e6;border:1px solid rgba(220,53,69,.2);border-radius:9px;padding:9px 13px;font-size:13px;color:var(--danger);margin-bottom:13px;}
+#landing-screen{position:fixed;inset:0;background:var(--white);z-index:290;overflow-y:auto;}
+.lnav{display:flex;align-items:center;justify-content:space-between;padding:calc(14px + var(--safe-top)) 18px 14px;}
+.llogo{display:flex;align-items:center;gap:8px;}
+.llogo-ico{width:34px;height:34px;background:linear-gradient(135deg,var(--green),var(--green2));border-radius:9px;display:flex;align-items:center;justify-content:center;}
+.llogo-ico svg{width:18px;height:18px;fill:var(--gold2);}
+.lhero{text-align:center;padding:28px 22px 36px;}
+.ltag{display:inline-flex;background:var(--green-light);border:1px solid var(--border2);border-radius:20px;padding:5px 14px;font-size:12px;color:var(--green);font-weight:600;margin-bottom:18px;}
+.lh1{font-family:'Playfair Display',serif;font-weight:700;font-size:30px;line-height:1.2;margin-bottom:13px;}
+.lh1 em{color:var(--green);font-style:normal;} .lh1 strong{color:var(--gold);}
+.lp{font-size:14.5px;color:var(--muted);line-height:1.7;margin-bottom:28px;}
+.fgrid{display:grid;grid-template-columns:1fr 1fr;gap:11px;padding:0 18px 28px;}
+.fc{background:var(--off);border:1px solid var(--border);border-radius:14px;padding:14px;}
+.fc-ico{font-size:24px;margin-bottom:7px;} .fc-t{font-weight:700;font-size:13px;margin-bottom:3px;} .fc-d{font-size:11.5px;color:var(--muted);line-height:1.5;}
+.pplan{background:var(--white);border:1.5px solid var(--border2);border-radius:16px;padding:18px;margin:0 18px 11px;}
+.pplan.hl{border-color:var(--green);background:var(--green-light);}
+.pplan-n{font-family:'Playfair Display',serif;font-weight:700;font-size:19px;}
+.pplan-p{font-family:'Playfair Display',serif;font-weight:700;font-size:28px;color:var(--green);margin:5px 0 12px;}
+.pplan-f{font-size:12.5px;color:var(--text2);line-height:1.9;}
+.gmain{position:relative;height:145px;border-radius:13px;overflow:hidden;background:linear-gradient(135deg,var(--green-light),var(--green-mid));margin-bottom:9px;}
+.gnav{position:absolute;top:50%;transform:translateY(-50%);width:28px;height:28px;border-radius:50%;background:rgba(255,255,255,.92);border:none;color:var(--green);font-size:15px;cursor:pointer;z-index:2;display:flex;align-items:center;justify-content:center;font-weight:700;box-shadow:0 2px 8px rgba(0,0,0,.12);}
+.gcnt{position:absolute;bottom:7px;right:9px;background:rgba(0,0,0,.5);color:#fff;font-size:11px;padding:2px 8px;border-radius:10px;font-weight:600;}
+.gthumb{position:relative;width:52px;height:52px;border-radius:9px;overflow:hidden;cursor:pointer;flex-shrink:0;border:2px solid transparent;}
+.gthumb.sel{border-color:var(--green);}
+.gthumb img{width:100%;height:100%;object-fit:cover;}
+.gtdel{position:absolute;top:2px;right:2px;width:15px;height:15px;border-radius:50%;background:rgba(220,53,69,.9);border:none;color:#fff;font-size:9px;cursor:pointer;display:flex;align-items:center;justify-content:center;}
+.akpi{background:var(--white);border-radius:13px;padding:13px;box-shadow:var(--shadow);border:1px solid var(--border);text-align:center;}
+.atab-btn{padding:9px 14px;background:none;border:none;border-bottom:2.5px solid transparent;color:var(--muted);font-size:13px;cursor:pointer;font-family:'Plus Jakarta Sans',sans-serif;font-weight:500;white-space:nowrap;}
+.atab-btn.active{border-bottom-color:var(--green);color:var(--green);font-weight:700;}
+.tgl{position:relative;width:40px;height:22px;cursor:pointer;flex-shrink:0;}
+.tgl input{opacity:0;width:0;height:0;}
+.tgl-sl{position:absolute;inset:0;background:#ddd;border-radius:11px;transition:.2s;}
+.tgl-sl:before{content:'';position:absolute;width:16px;height:16px;border-radius:50%;background:#fff;top:3px;left:3px;transition:.2s;box-shadow:0 1px 4px rgba(0,0,0,.15);}
+.tgl input:checked+.tgl-sl{background:var(--green);}
+.tgl input:checked+.tgl-sl:before{transform:translateX(18px);}
+#loading{position:fixed;inset:0;background:var(--white);z-index:999;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:18px;}
+.lico{width:68px;height:68px;background:linear-gradient(135deg,var(--green),var(--green2));border-radius:20px;display:flex;align-items:center;justify-content:center;box-shadow:0 8px 28px rgba(26,107,60,.28);}
+.lico svg{width:36px;height:36px;fill:var(--gold2);}
+.skeleton{background:linear-gradient(90deg,var(--green-light) 25%,var(--green-mid) 50%,var(--green-light) 75%);background-size:200% 100%;animation:shimmer 1.4s infinite;border-radius:8px;}
+@keyframes shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+</style>
+</head>
+<body id="artifacts-component-root-html">
+
+<div id="loading" style="display: none;">
+  <div class="lico"><svg viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"></path><polyline points="9 22 9 12 15 12 15 22" fill="none" stroke="rgba(255,255,255,.5)" stroke-width="1.5"></polyline></svg></div>
+  <div style="font-family:&#39;Playfair Display&#39;,serif;font-weight:700;font-size:22px;">Imob<span style="color:var(--green);">Post</span> AI</div>
+  <div style="display:flex;gap:6px;">
+    <div style="width:7px;height:7px;border-radius:50%;background:var(--green);animation:bounce .8s .0s infinite;"></div>
+    <div style="width:7px;height:7px;border-radius:50%;background:var(--gold);animation:bounce .8s .16s infinite;"></div>
+    <div style="width:7px;height:7px;border-radius:50%;background:var(--green);animation:bounce .8s .32s infinite;"></div>
+  </div>
+</div>
+
+<!-- LANDING -->
+<div id="landing-screen" style="display: block;">
+  <div class="lnav">
+    <div class="llogo"><div class="llogo-ico"><svg viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"></path><polyline points="9 22 9 12 15 12 15 22" fill="none" stroke="rgba(255,255,255,.6)" stroke-width="1.5"></polyline></svg></div><span style="font-family:&#39;Playfair Display&#39;,serif;font-weight:700;font-size:15px;">Imob<span style="color:var(--green);">Post</span> AI</span></div>
+    <button class="btn btn-s btn-sm" onclick="showAuth(&#39;login&#39;)">Entrar</button>
+  </div>
+  <div class="lhero">
+    <div class="ltag">✨ Powered by Claude AI</div>
+    <h1 class="lh1">Posts imobiliários<br><em>gerados por IA</em><br>em <strong>segundos</strong></h1>
+    <p class="lp">Crie legendas profissionais para seus imóveis. Foque em vender. A IA cuida do marketing.</p>
+    <button class="btn btn-p btn-fw" style="max-width:300px;font-size:14.5px;padding:13px;" onclick="showAuth(&#39;signup&#39;)">Começar agora →</button>
+  </div>
+  <div class="fgrid">
+    <div class="fc"><div class="fc-ico">⚡</div><div class="fc-t">IA Real</div><div class="fc-d">Legendas pelo Claude AI por plataforma</div></div>
+    <div class="fc"><div class="fc-ico">☁️</div><div class="fc-t">Na Nuvem</div><div class="fc-d">Dados seguros, acesse em qualquer celular</div></div>
+    <div class="fc"><div class="fc-ico">📱</div><div class="fc-t">Multi-canal</div><div class="fc-d">Instagram, Facebook, WhatsApp, LinkedIn</div></div>
+    <div class="fc"><div class="fc-ico">👥</div><div class="fc-t">CRM</div><div class="fc-d">Leads do contato ao fechamento</div></div>
+  </div>
+  <div style="padding-bottom:16px;">
+    <div style="font-family:&#39;Playfair Display&#39;,serif;font-weight:700;font-size:20px;text-align:center;margin:4px 0 18px;">Planos</div>
+    <div class="pplan"><div class="pplan-n">Starter</div><div class="pplan-p">R$ 47<span style="font-size:13px;font-weight:400;color:var(--muted);">/mês</span></div><div class="pplan-f">✓ 10 imóveis · ✓ 50 posts/mês<br>✓ Instagram &amp; WhatsApp</div><button class="btn btn-s btn-fw" style="margin-top:12px;" onclick="showAuth(&#39;signup&#39;)">Começar</button></div>
+    <div class="pplan hl"><div style="font-size:10.5px;font-weight:700;color:var(--green);margin-bottom:5px;text-transform:uppercase;letter-spacing:.4px;">⭐ Mais Popular</div><div class="pplan-n">Pro</div><div class="pplan-p">R$ 97<span style="font-size:13px;font-weight:400;color:var(--muted);">/mês</span></div><div class="pplan-f">✓ 50 imóveis · ✓ Posts ilimitados<br>✓ Todas as plataformas · ✓ Galeria de fotos</div><button class="btn btn-p btn-fw" style="margin-top:12px;" onclick="showAuth(&#39;signup&#39;)">Começar</button></div>
+    <div class="pplan"><div class="pplan-n">Imobiliária</div><div class="pplan-p">R$ 247<span style="font-size:13px;font-weight:400;color:var(--muted);">/mês</span></div><div class="pplan-f">✓ Ilimitado · ✓ Multi-usuários<br>✓ Relatórios · ✓ API</div><button class="btn btn-s btn-fw" style="margin-top:12px;" onclick="showAuth(&#39;signup&#39;)">Começar</button></div>
+  </div>
+</div>
+
+<!-- AUTH -->
+<div id="auth-screen" style="display:none;">
+  <div style="text-align:center;margin-bottom:28px;">
+    <div class="auth-logo"><svg viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"></path><polyline points="9 22 9 12 15 12 15 22" fill="none" stroke="rgba(255,255,255,.6)" stroke-width="1.5"></polyline></svg></div>
+    <h1 class="auth-h1">Imob<span>Post</span> AI</h1>
+    <p style="font-size:14px;color:var(--muted);" id="auth-sub">Acesse sua conta</p>
+  </div>
+  <div id="auth-err" class="errmsg" style="display:none;"></div>
+  <div id="auth-ng" class="fg" style="display:none;"><label>Nome completo</label><input type="text" id="auth-name" placeholder="Seu nome completo"></div>
+  <div class="fg"><label>Email</label><input type="email" id="auth-email" placeholder="seu@email.com"></div>
+  <div class="fg"><label>Senha</label><input type="password" id="auth-pass" placeholder="Mínimo 6 caracteres" onkeydown="if(event.key===&#39;Enter&#39;)submitAuth()"></div>
+  <div id="auth-forgot" style="text-align:right;margin-bottom:14px;"><a onclick="forgotPassword()" style="font-size:12.5px;color:var(--green);cursor:pointer;font-weight:500;">Esqueci minha senha</a></div>
+  <button class="btn btn-p btn-fw" id="auth-btn" onclick="submitAuth()">Entrar</button>
+  <div style="text-align:center;margin-top:18px;font-size:13.5px;color:var(--muted);"><span id="auth-tt">Não tem conta?</span> <a onclick="toggleAuthMode()" style="color:var(--green);cursor:pointer;font-weight:700;" id="auth-tl">Cadastre-se</a></div>
+  <button onclick="document.getElementById(&#39;landing-screen&#39;).style.display=&#39;block&#39;;document.getElementById(&#39;auth-screen&#39;).style.display=&#39;none&#39;;" style="margin-top:14px;background:none;border:none;color:var(--muted);font-size:13px;cursor:pointer;font-family:&#39;Plus Jakarta Sans&#39;,sans-serif;width:100%;">← Voltar</button>
+</div>
+
+<!-- APP -->
+<div id="app" style="display:none;">
+  <div id="topbar">
+    <div class="tlogo"><svg viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"></path><polyline points="9 22 9 12 15 12 15 22" fill="none" stroke="rgba(255,255,255,.6)" stroke-width="1.5"></polyline></svg></div>
+    <div id="topbar-title">Imob<span>Post</span> AI</div>
+    <div class="uchip" onclick="navTo(&#39;settings&#39;)"><div class="uav" id="user-av">?</div><span id="user-plan">Pro</span></div>
+  </div>
+  <div id="content">
+    <!-- DASHBOARD -->
+    <div class="page active" id="page-dashboard">
+      <div class="hero"><div class="hero-h" id="dash-greeting">Bom dia! 👋</div><div class="hero-s">Painel de <span class="gold-txt">marketing imobiliário</span></div></div>
+      <div class="mgrid">
+        <div class="mcard"><div class="mico" style="background:var(--green-light);">🏡</div><div class="mval" id="m-props">–</div><div class="mlbl">Imóveis</div></div>
+        <div class="mcard"><div class="mico" style="background:var(--gold-light);">👥</div><div class="mval" id="m-leads" style="color:var(--green);">–</div><div class="mlbl">Leads</div></div>
+        <div class="mcard"><div class="mico" style="background:#e8f0fe;">✅</div><div class="mval" id="m-avail" style="color:var(--green);">–</div><div class="mlbl">Disponíveis</div></div>
+        <div class="mcard"><div class="mico" style="background:var(--gold-light);">🏆</div><div class="mval" id="m-closed" style="color:var(--gold);">–</div><div class="mlbl">Fechados</div></div>
+      </div>
+      <div class="sec"><div class="sec-hdr"><div class="sec-ttl">Imóveis Recentes</div><div class="sec-lnk" onclick="navTo(&#39;properties&#39;)">Ver todos →</div></div><div id="dash-props"></div></div>
+      <div class="sec" style="margin-top:4px;"><div class="sec-hdr"><div class="sec-ttl">Últimos Leads</div><div class="sec-lnk" onclick="navTo(&#39;leads&#39;)">Ver todos →</div></div><div class="card" style="padding:0 14px;"><div id="dash-leads"></div></div></div>
+      <div style="height:20px;"></div>
+    </div>
+    <!-- PROPERTIES -->
+    <div class="page" id="page-properties">
+      <div class="hero"><div class="hero-h">Meus Imóveis</div><div class="hero-s" id="props-sub">Carregando...</div></div>
+      <div class="sec" style="margin-top:14px;"><button class="btn btn-p btn-fw" onclick="openPropModal()" style="margin-bottom:14px;">＋ Novo Imóvel</button><div id="props-list"></div></div>
+    </div>
+    <!-- GENERATOR -->
+    <div class="page" id="page-generator">
+      <div class="hero"><div class="hero-h">⚡ Gerar Post com IA</div><div class="hero-s">Legendas profissionais em segundos</div></div>
+      <div class="sec" style="margin-top:14px;">
+        <div class="card"><div class="cttl">Selecionar Imóvel</div><div class="fg" style="margin:0;"><select id="gen-prop"><option value="">— carregando imóveis —</option></select></div></div>
+        <div class="card"><div class="cttl">Plataforma</div>
+          <div class="pgrid">
+            <div class="pbtn sel" onclick="selPlat(this,&#39;instagram&#39;)"><span style="font-size:22px;">📸</span>Instagram</div>
+            <div class="pbtn" onclick="selPlat(this,&#39;facebook&#39;)"><span style="font-size:22px;">👍</span>Facebook</div>
+            <div class="pbtn" onclick="selPlat(this,&#39;whatsapp&#39;)"><span style="font-size:22px;">💬</span>WhatsApp</div>
+            <div class="pbtn" onclick="selPlat(this,&#39;linkedin&#39;)"><span style="font-size:22px;">💼</span>LinkedIn</div>
+          </div>
+        </div>
+        <div class="card"><div class="cttl">Tom de Voz</div>
+          <div class="tgrid">
+            <div class="tbtn sel" onclick="selToneBtn(this,&#39;profissional&#39;)">Profissional</div>
+            <div class="tbtn" onclick="selToneBtn(this,&#39;descontraído&#39;)">Descontraído</div>
+            <div class="tbtn" onclick="selToneBtn(this,&#39;luxo&#39;)">Luxo</div>
+            <div class="tbtn" onclick="selToneBtn(this,&#39;urgente&#39;)">Urgente</div>
+            <div class="tbtn" onclick="selToneBtn(this,&#39;emocional&#39;)">Emocional</div>
+            <div class="tbtn" onclick="selToneBtn(this,&#39;direto&#39;)">Direto</div>
+          </div>
+        </div>
+        <button class="btn btn-g btn-fw" onclick="generatePost()" id="gen-btn" style="margin-bottom:12px;">✨ Gerar com IA</button>
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:11px;"><div class="cttl" style="margin:0;">Legenda Gerada</div><button class="btn btn-s btn-sm" id="copy-btn" onclick="copyPost()" disabled="">Copiar</button></div>
+          <div class="pout" id="gen-output">Selecione um imóvel e toque em "Gerar com IA".</div>
+        </div>
+      </div>
+      <div style="height:20px;"></div>
+    </div>
+    <!-- LEADS -->
+    <div class="page" id="page-leads">
+      <div class="hero"><div class="hero-h">Leads</div><div class="hero-s">Seus contatos e oportunidades</div></div>
+      <div class="sec" style="margin-top:14px;">
+        <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:9px;margin-bottom:14px;" id="lead-metrics"></div>
+        <button class="btn btn-p btn-fw" onclick="openLeadModal()" style="margin-bottom:14px;">＋ Novo Lead</button>
+        <div class="card" style="padding:0 14px;"><div id="leads-list"></div></div>
+      </div>
+      <div style="height:20px;"></div>
+    </div>
+    <!-- SETTINGS -->
+    <div class="page" id="page-settings">
+      <div class="hero"><div class="hero-h">Configurações</div><div class="hero-s">Perfil e preferências</div></div>
+      <div class="sec" style="margin-top:14px;">
+        <div class="card"><div class="cttl">Perfil</div>
+          <div class="fg"><label>Nome</label><input type="text" id="cfg-name"></div>
+          <div class="fg"><label>Email</label><input type="email" id="cfg-email" disabled="" style="opacity:.6;"></div>
+          <div class="fg"><label>WhatsApp</label><input type="text" id="cfg-phone" placeholder="(00) 00000-0000"></div>
+          <div class="fg"><label>Agência</label><input type="text" id="cfg-agency" placeholder="Nome da imobiliária"></div>
+          <button class="btn btn-p btn-fw" onclick="saveSettings()">Salvar perfil</button>
+        </div>
+        <div class="card"><div class="cttl">Redes Sociais</div>
+          <div class="fg"><label>Instagram</label><input type="text" id="cfg-ig" placeholder="@seu_perfil"></div>
+          <div class="fg"><label>LinkedIn</label><input type="text" id="cfg-li" placeholder="linkedin.com/in/seuperfil"></div>
+        </div>
+        <div class="card">
+          <div class="cttl">Plano Atual</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:11px;">
+            <div><div style="font-family:&#39;Playfair Display&#39;,serif;font-weight:700;font-size:20px;" id="plan-name-disp">–</div><div style="font-size:11.5px;color:var(--muted);">Ativo</div></div>
+            <span class="badge bg" id="plan-badge">–</span>
+          </div>
+          <button class="btn btn-s btn-fw">Gerenciar assinatura</button>
+        </div>
+        <button class="btn btn-d btn-fw" onclick="logout()">Sair da conta</button>
+      </div>
+      <div style="height:20px;"></div>
+    </div>
+    <!-- ADMIN -->
+    <div class="page" id="page-admin">
+      <div class="hero" style="background:linear-gradient(135deg,#8a6a00,var(--gold));"><div class="hero-h">⚙️ Painel Admin</div><div class="hero-s">Visão completa do negócio 👑</div></div>
+      <div class="sec" style="margin-top:14px;">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px;" id="admin-kpis"></div>
+        <div style="display:flex;gap:0;border-bottom:2px solid var(--border2);margin-bottom:14px;overflow-x:auto;">
+          <button onclick="setAdminTab(&#39;users&#39;)" class="atab-btn active" data-tab="users">Usuários</button>
+          <button onclick="setAdminTab(&#39;payments&#39;)" class="atab-btn" data-tab="payments">Pagamentos</button>
+          <button onclick="setAdminTab(&#39;recebimento&#39;)" class="atab-btn" data-tab="recebimento" style="color:var(--gold);">💳 Recebimento</button>
+        </div>
+        <div id="admin-tab-users"></div>
+        <div id="admin-tab-payments" style="display:none;"></div>
+        <div id="admin-tab-recebimento" style="display:none;"></div>
+      </div>
+      <div style="height:20px;"></div>
+    </div>
+  </div>
+  <nav id="bottom-nav">
+    <button class="ntab active" id="nav-dashboard" onclick="navTo(&#39;dashboard&#39;)"><div class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"></rect><rect x="14" y="3" width="7" height="7" rx="1.5"></rect><rect x="3" y="14" width="7" height="7" rx="1.5"></rect><rect x="14" y="14" width="7" height="7" rx="1.5"></rect></svg></div><span class="lbl">Início</span></button>
+    <button class="ntab" id="nav-properties" onclick="navTo(&#39;properties&#39;)"><div class="ico"><svg viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"></path><polyline points="9 22 9 12 15 12 15 22"></polyline></svg></div><span class="lbl">Imóveis</span></button>
+    <button class="ntab" id="nav-generator" onclick="navTo(&#39;generator&#39;)"><div class="ico"><svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg></div><span class="lbl">Post IA</span></button>
+    <button class="ntab" id="nav-leads" onclick="navTo(&#39;leads&#39;)"><div class="ico"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75"></path></svg></div><span class="lbl">Leads</span></button>
+    <button class="ntab" id="nav-settings" onclick="navTo(&#39;settings&#39;)"><div class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"></path></svg></div><span class="lbl">Config</span></button>
+    <button class="ntab" id="nav-admin" onclick="navTo(&#39;admin&#39;)" style="display:none;"><div class="ico" style="background:transparent!important;"><svg viewBox="0 0 24 24" style="stroke:var(--gold)!important;"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg></div><span class="lbl" style="color:var(--gold);">Admin</span></button>
+  </nav>
+</div>
+
+<!-- PROP MODAL -->
+<div class="movl" id="prop-modal">
+  <div class="msheet">
+    <div class="mhandle"></div>
+    <div class="mttl" id="prop-modal-title">Novo Imóvel</div>
+    <div class="fg">
+      <label>Fotos <span style="color:var(--muted);font-weight:400;text-transform:none;">(até 10)</span></label>
+      <div class="gmain" id="gmain-box">
+        <div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:7px;color:var(--muted);cursor:pointer;" id="gph" onclick="document.getElementById(&#39;photo-input&#39;).click()">
+          <div style="font-size:30px;">📷</div><div style="font-size:13px;font-weight:500;">Toque para adicionar fotos</div>
+        </div>
+        <img id="gmain-img" style="width:100%;height:100%;object-fit:cover;display:none;">
+        <button id="gprev" onclick="galleryNav(-1)" class="gnav" style="display:none;left:7px;">‹</button>
+        <button id="gnext" onclick="galleryNav(1)" class="gnav" style="display:none;right:7px;">›</button>
+        <div id="gcnt" class="gcnt" style="display:none;"></div>
+      </div>
+      <div id="gthumbs" style="display:flex;gap:7px;flex-wrap:wrap;margin-bottom:9px;"></div>
+      <button onclick="document.getElementById(&#39;photo-input&#39;).click()" class="btn btn-s btn-fw btn-sm">＋ Adicionar foto</button>
+      <input type="file" id="photo-input" accept="image/*" multiple="" style="display:none;" onchange="handlePhotos(this)">
+    </div>
+    <div class="fg"><label>Título *</label><input type="text" id="p-titulo" placeholder="Ex: Apto 3Q – Boa Viagem"></div>
+    <div class="fr2"><div class="fg"><label>Tipo</label><select id="p-tipo"><option>Apartamento</option><option>Casa</option><option>Cobertura</option><option>Sala Comercial</option><option>Kitnet</option><option>Terreno</option></select></div><div class="fg"><label>Status</label><select id="p-status"><option>Disponível</option><option>Reservado</option><option>Vendido</option></select></div></div>
+    <div class="fr2"><div class="fg"><label>Bairro</label><input type="text" id="p-bairro" placeholder="Boa Viagem"></div><div class="fg"><label>Cidade</label><input type="text" id="p-cidade" value="Recife"></div></div>
+    <div class="fr2"><div class="fg"><label>Valor (R$)</label><input type="text" id="p-valor" placeholder="450.000"></div><div class="fg"><label>Área (m²)</label><input type="text" id="p-area" placeholder="85"></div></div>
+    <div class="fr2"><div class="fg"><label>Quartos</label><select id="p-quartos"><option>1</option><option>2</option><option selected="">3</option><option>4</option><option>5+</option></select></div><div class="fg"><label>Vagas</label><select id="p-vagas"><option>0</option><option>1</option><option selected="">2</option><option>3</option><option>4+</option></select></div></div>
+    <div class="fg"><label>Descrição / Diferenciais</label><textarea id="p-desc" placeholder="Descreva os diferenciais do imóvel..."></textarea></div>
+    <div style="display:flex;gap:10px;"><button class="btn btn-s" style="flex:1;" onclick="closePropModal()">Cancelar</button><button class="btn btn-p" style="flex:1;" id="save-prop-btn" onclick="saveProp()">Salvar</button></div>
+  </div>
+</div>
+
+<!-- LEAD MODAL -->
+<div class="movl" id="lead-modal">
+  <div class="msheet">
+    <div class="mhandle"></div>
+    <div class="mttl">Novo Lead</div>
+    <div class="fr2"><div class="fg"><label>Nome *</label><input type="text" id="l-nome" placeholder="Nome completo"></div><div class="fg"><label>WhatsApp</label><input type="tel" id="l-tel" placeholder="(00) 00000-0000"></div></div>
+    <div class="fr2"><div class="fg"><label>Interesse</label><input type="text" id="l-interesse" placeholder="Ex: Apto 3Q"></div><div class="fg"><label>Origem</label><select id="l-origem"><option>Instagram</option><option>WhatsApp</option><option>Facebook</option><option>LinkedIn</option><option>Indicação</option><option>Site</option></select></div></div>
+    <div class="fg"><label>Observações</label><textarea id="l-obs" placeholder="Detalhes sobre o lead..."></textarea></div>
+    <div style="display:flex;gap:10px;"><button class="btn btn-s" style="flex:1;" onclick="closeLeadModal()">Cancelar</button><button class="btn btn-p" style="flex:1;" id="save-lead-btn" onclick="saveLead()">Salvar</button></div>
+  </div>
+</div>
+
+<div id="notif"><span id="notif-dot" style="width:7px;height:7px;border-radius:50%;flex-shrink:0;"></span><span id="notif-text"></span></div>
+
+<script>
+// ── SUPABASE CONFIG ────────────────────────────────────────────────────────
+const SUPABASE_URL = 'https://oydhtamjsxgoetrlkzkh.supabase.co';
+const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im95ZGh0YW1qc3hnb2V0cmxremtoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzcwNzkwOTEsImV4cCI6MjA5MjY1NTA5MX0.goHSKI3uOJlCjyzRXSYF_zTyR5e1Y81ehlao2FI4g6k';
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+// ── STATE ─────────────────────────────────────────────────────────────────
+let CU = null; // current user profile
+let props = [], leads = [];
+let editPId = null, selPlatVal = 'instagram', selToneVal = 'profissional';
+let gPhotos = [], gIdx = 0;
+const pimMap = {};
+
+// ── UTILS ─────────────────────────────────────────────────────────────────
+const uid = () => crypto.randomUUID();
+const inits = n => n.split(' ').map(x=>x[0]).filter(Boolean).slice(0,2).join('').toUpperCase();
+const agrad = s => { const h = s.charCodeAt(0)*37%360; return `linear-gradient(135deg,hsl(${h},45%,32%),hsl(${(h+60)%360},45%,42%))`; };
+const isOwner = u => u?.role === 'owner';
+const sBadge = s => ({Disponível:'bg',Reservado:'bo',Vendido:'bgr',Novo:'bg','Em contato':'bo',Proposta:'bb',Aguardando:'bgr',Fechado:'bg'})[s]||'bgr';
+
+function notif(msg, c='var(--green)') {
+  const n = document.getElementById('notif');
+  document.getElementById('notif-text').textContent = msg;
+  document.getElementById('notif-dot').style.background = c;
+  n.classList.add('show');
+  setTimeout(() => n.classList.remove('show'), 3000);
+}
+
+// ── IMAGE COMPRESS ─────────────────────────────────────────────────────────
+function compress(file, cb) {
+  const r = new FileReader();
+  r.onload = ev => {
+    const i = new Image();
+    i.onload = () => {
+      const M=800, s=Math.min(1,M/Math.max(i.width,i.height));
+      const c = document.createElement('canvas');
+      c.width=Math.round(i.width*s); c.height=Math.round(i.height*s);
+      c.getContext('2d').drawImage(i,0,0,c.width,c.height);
+      cb(c.toDataURL('image/jpeg',.8));
+    };
+    i.src = ev.target.result;
+  };
+  r.readAsDataURL(file);
+}
+
+// ── GALLERY ────────────────────────────────────────────────────────────────
+function gRender() {
+  const m=document.getElementById('gmain-img'), ph=document.getElementById('gph'),
+    pv=document.getElementById('gprev'), nx=document.getElementById('gnext'),
+    ct=document.getElementById('gcnt'), th=document.getElementById('gthumbs');
+  if (!gPhotos.length) {
+    m.style.display='none'; ph.style.display='flex';
+    pv.style.display=nx.style.display=ct.style.display='none';
+    th.innerHTML=''; return;
+  }
+  ph.style.display='none'; m.style.display='block'; m.src=gPhotos[gIdx];
+  pv.style.display=nx.style.display=gPhotos.length>1?'flex':'none';
+  ct.style.display='block'; ct.textContent=`${gIdx+1}/${gPhotos.length}`;
+  th.innerHTML=gPhotos.map((f,i)=>`
+    <div class="gthumb ${i===gIdx?'sel':''}" onclick="gIdx=${i};gRender();">
+      <img src="${f}">
+      <button class="gtdel" onclick="event.stopPropagation();rmPhoto(${i});">✕</button>
+    </div>`).join('');
+}
+function galleryNav(d) { gIdx=(gIdx+d+gPhotos.length)%gPhotos.length; gRender(); }
+function rmPhoto(i) { gPhotos.splice(i,1); gIdx=Math.min(gIdx,Math.max(0,gPhotos.length-1)); gRender(); }
+function handlePhotos(inp) {
+  const fs=Array.from(inp.files), rem=10-gPhotos.length, tp=fs.slice(0,rem);
+  if (fs.length>rem) notif('Máx. 10 fotos','var(--gold)');
+  let done=0;
+  tp.forEach(f=>compress(f,d=>{gPhotos.push(d);done++;if(done===tp.length){gIdx=0;gRender();}}));
+  inp.value='';
+}
+
+// ── AUTH ───────────────────────────────────────────────────────────────────
+let authMode = 'login';
+
+function showAuth(mode='login') {
+  authMode = mode;
+  document.getElementById('landing-screen').style.display='none';
+  document.getElementById('auth-screen').style.display='flex';
+  updateAuthUI();
+}
+
+function updateAuthUI() {
+  const isSignup = authMode === 'signup';
+  document.getElementById('auth-sub').textContent = isSignup ? 'Crie sua conta grátis' : 'Acesse sua conta';
+  document.getElementById('auth-btn').textContent = isSignup ? 'Criar conta' : 'Entrar';
+  document.getElementById('auth-tt').textContent = isSignup ? 'Já tem conta?' : 'Não tem conta?';
+  document.getElementById('auth-tl').textContent = isSignup ? 'Entrar' : 'Cadastre-se';
+  document.getElementById('auth-ng').style.display = isSignup ? 'block' : 'none';
+  document.getElementById('auth-forgot').style.display = isSignup ? 'none' : 'block';
+  document.getElementById('auth-err').style.display = 'none';
+}
+
+function toggleAuthMode() {
+  authMode = authMode === 'login' ? 'signup' : 'login';
+  updateAuthUI();
+}
+
+function showAuthErr(m) {
+  const e = document.getElementById('auth-err');
+  e.textContent = m; e.style.display = 'block';
+}
+
+async function submitAuth() {
+  const email = document.getElementById('auth-email').value.trim();
+  const pass = document.getElementById('auth-pass').value;
+  const name = document.getElementById('auth-name').value.trim();
+  const btn = document.getElementById('auth-btn');
+  btn.textContent = '⏳ Aguarde...'; btn.disabled = true;
+
+  try {
+    if (authMode === 'signup') {
+      if (!name) { showAuthErr('Informe seu nome.'); btn.textContent='Criar conta'; btn.disabled=false; return; }
+      const { error } = await sb.auth.signUp({
+        email, password: pass,
+        options: { data: { name } }
+      });
+      if (error) { showAuthErr(error.message); btn.textContent='Criar conta'; btn.disabled=false; return; }
+      notif('Conta criada! Verifique seu email.');
+      showAuthErr('✅ Verifique seu email para confirmar o cadastro.');
+      document.getElementById('auth-err').style.background='var(--green-light)';
+      document.getElementById('auth-err').style.color='var(--green)';
+      document.getElementById('auth-err').style.borderColor='var(--border2)';
+    } else {
+      const { data, error } = await sb.auth.signInWithPassword({ email, password: pass });
+      if (error) { showAuthErr('Email ou senha incorretos.'); btn.textContent='Entrar'; btn.disabled=false; return; }
+      await bootApp(data.user);
+    }
+  } catch(e) {
+    showAuthErr('Erro de conexão. Tente novamente.');
+  }
+  btn.disabled = false;
+}
+
+async function forgotPassword() {
+  const email = document.getElementById('auth-email').value.trim();
+  if (!email) { showAuthErr('Informe seu email primeiro.'); return; }
+  await sb.auth.resetPasswordForEmail(email);
+  notif('Email de recuperação enviado!');
+}
+
+async function logout() {
+  await sb.auth.signOut();
+  CU = null; props = []; leads = [];
+  document.getElementById('app').style.display = 'none';
+  document.getElementById('landing-screen').style.display = 'block';
+}
+
+// ── BOOT APP ───────────────────────────────────────────────────────────────
+async function bootApp(user) {
+  // Busca perfil do usuário no banco
+  const { data: profile } = await sb.from('profiles').select('*').eq('id', user.id).single();
+  CU = profile || { id: user.id, name: user.user_metadata?.name || user.email, email: user.email, plan: 'starter', role: 'user' };
+
+  document.getElementById('auth-screen').style.display = 'none';
+  document.getElementById('landing-screen').style.display = 'none';
+  document.getElementById('app').style.display = 'flex';
+  document.getElementById('user-av').textContent = inits(CU.name || CU.email);
+  document.getElementById('user-plan').textContent = isOwner(CU) ? '👑' : CU.plan;
+  document.getElementById('cfg-name').value = CU.name || '';
+  document.getElementById('cfg-email').value = CU.email || '';
+  document.getElementById('cfg-phone').value = CU.phone || '';
+  document.getElementById('cfg-agency').value = CU.agency || '';
+  document.getElementById('cfg-ig').value = CU.instagram || '';
+  document.getElementById('cfg-li').value = CU.linkedin || '';
+  document.getElementById('plan-name-disp').textContent = CU.plan || 'starter';
+  document.getElementById('plan-badge').textContent = CU.plan || 'starter';
+  if (isOwner(CU)) document.getElementById('nav-admin').style.display = 'flex';
+
+  // Saudação por horário
+  const h = new Date().getHours();
+  const greet = h < 12 ? 'Bom dia' : h < 18 ? 'Boa tarde' : 'Boa noite';
+  document.getElementById('dash-greeting').textContent = `${greet}, ${CU.name?.split(' ')[0] || ''}! 👋`;
+
+  await loadData();
+  navTo('dashboard');
+}
+
+async function loadData() {
+  const [{ data: p }, { data: l }] = await Promise.all([
+    sb.from('properties').select('*').eq('user_id', CU.id).order('created_at', { ascending: false }),
+    sb.from('leads').select('*').eq('user_id', CU.id).order('created_at', { ascending: false })
+  ]);
+  props = p || [];
+  leads = l || [];
+  renderDashboard();
+  populateGenSel();
+}
+
+// ── NAVIGATION ─────────────────────────────────────────────────────────────
+function navTo(page) {
+  document.querySelectorAll('.page').forEach(x => x.classList.remove('active'));
+  document.querySelectorAll('.ntab').forEach(b => b.classList.remove('active'));
+  document.getElementById('page-'+page).classList.add('active');
+  const nb = document.getElementById('nav-'+page);
+  if (nb) nb.classList.add('active');
+  if (page === 'properties') renderProps();
+  if (page === 'leads') renderLeads();
+  if (page === 'generator') populateGenSel();
+  if (page === 'admin') loadAdmin();
+}
+
+// ── DASHBOARD ──────────────────────────────────────────────────────────────
+function renderDashboard() {
+  const avail = props.filter(p => p.status === 'Disponível').length;
+  document.getElementById('m-props').textContent = props.length;
+  document.getElementById('m-leads').textContent = leads.length;
+  document.getElementById('m-avail').textContent = avail;
+  document.getElementById('m-closed').textContent = leads.filter(l => l.status === 'Fechado').length;
+
+  document.getElementById('dash-props').innerHTML = props.slice(0,2).map(p => {
+    const f = p.fotos?.[0] || null;
+    return `<div class="pcard">
+      <div class="pimg-wrap">${f ? `<img src="${f}" style="width:100%;height:100%;object-fit:cover;">` : `<div style="text-align:center;"><div style="font-size:30px;margin-bottom:5px;">🏡</div><div style="font-size:12px;">Sem foto</div></div>`}</div>
+      <div class="pbody"><div class="pline"></div><div class="pttl">${p.titulo}</div><div class="psub">${p.tipo} · ${p.bairro}</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px;"><div class="pprice">R$ ${p.valor}</div><span class="badge ${sBadge(p.status)}">${p.status}</span></div></div>
+    </div>`;
+  }).join('') || `<div style="text-align:center;padding:20px;color:var(--muted);font-size:13px;">Nenhum imóvel ainda<br><button class="btn btn-p btn-sm" onclick="navTo('properties')" style="margin-top:10px;">Cadastrar primeiro</button></div>`;
+
+  document.getElementById('dash-leads').innerHTML = leads.slice(0,3).map(l =>
+    `<div class="litem"><div class="lav" style="background:${agrad(l.nome)};">${inits(l.nome)}</div>
+    <div style="flex:1;"><div style="font-size:13px;font-weight:600;">${l.nome}</div><div style="font-size:12px;color:var(--muted);">${l.interesse}</div></div>
+    <span class="badge ${sBadge(l.status)}">${l.status}</span></div>`
+  ).join('') || `<div style="text-align:center;padding:18px;color:var(--muted);font-size:13px;">Nenhum lead ainda</div>`;
+}
+
+// ── PROPERTIES ─────────────────────────────────────────────────────────────
+function renderProps() {
+  document.getElementById('props-sub').textContent = `${props.length} cadastrado(s)`;
+  document.getElementById('props-list').innerHTML = props.map(p => {
+    const fs = p.fotos || [], fc = fs.length;
+    return `<div class="pcard">
+      <div class="pimg-wrap" style="position:relative;background:${fs[0]?'transparent':'linear-gradient(135deg,var(--green-light),var(--green-mid));'}">
+        ${fs[0] ? `<img id="pimg-${p.id}" src="${fs[0]}" style="width:100%;height:100%;object-fit:cover;">
+          ${fc>1?`<button onclick="pNav('${p.id}',-1,${JSON.stringify(fs).replace(/"/g,"'")})" class="gnav" style="left:6px;width:26px;height:26px;font-size:13px;">‹</button>
+          <button onclick="pNav('${p.id}',1,${JSON.stringify(fs).replace(/"/g,"'")})" class="gnav" style="right:6px;width:26px;height:26px;font-size:13px;">›</button>
+          <div id="pidx-${p.id}" class="gcnt">1/${fc}</div>`:''}` :
+          `<div style="text-align:center;color:var(--muted);"><div style="font-size:30px;margin-bottom:5px;">🏡</div><div style="font-size:12px;">Sem foto</div></div>`}
+      </div>
+      <div class="pbody"><div class="pline"></div>
+        <div class="pttl">${p.titulo}</div>
+        <div class="psub">${p.tipo} · ${p.bairro}, ${p.cidade}</div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">🛏 ${p.quartos}q · 📐 ${p.area}m² · 🚗 ${p.vagas||0}${fc>1?` · 📷 ${fc}`:''}</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <div class="pprice">R$ ${p.valor}</div>
+          <div style="display:flex;align-items:center;gap:7px;">
+            <span class="badge ${sBadge(p.status)}">${p.status}</span>
+            <button onclick="openPropModal('${p.id}')" class="btn btn-s btn-sm" style="padding:5px 9px;">✏️</button>
+            <button onclick="delProp('${p.id}')" class="btn btn-d btn-sm" style="padding:5px 9px;">🗑</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }).join('') || `<div style="text-align:center;padding:44px 20px;color:var(--muted);"><div style="font-size:44px;margin-bottom:10px;">🏡</div><div style="font-size:14px;font-weight:500;">Nenhum imóvel cadastrado</div></div>`;
+}
+
+function pNav(id, d, fs) {
+  if (!pimMap[id]) pimMap[id]=0;
+  pimMap[id]=(pimMap[id]+d+fs.length)%fs.length;
+  const i=document.getElementById(`pimg-${id}`), x=document.getElementById(`pidx-${id}`);
+  if(i) i.src=fs[pimMap[id]]; if(x) x.textContent=`${pimMap[id]+1}/${fs.length}`;
+}
+
+function openPropModal(id) {
+  editPId = id || null;
+  document.getElementById('prop-modal-title').textContent = id ? 'Editar Imóvel' : 'Novo Imóvel';
+  const p = id ? props.find(x => x.id === id) : null;
+  ['titulo','tipo','bairro','cidade','valor','area','quartos','vagas','status','desc'].forEach(f => {
+    const el = document.getElementById('p-'+f);
+    if (el) el.value = p ? (p[f] || p.descricao || '') : (f==='cidade'?'Recife':f==='quartos'?'3':f==='vagas'?'2':f==='status'?'Disponível':'');
+    if (f === 'desc' && el) el.value = p?.descricao || '';
+  });
+  gPhotos = p?.fotos ? [...p.fotos] : [];
+  gIdx = 0; gRender();
+  document.getElementById('prop-modal').classList.add('open');
+}
+function closePropModal() { document.getElementById('prop-modal').classList.remove('open'); }
+
+async function saveProp() {
+  const titulo = document.getElementById('p-titulo').value.trim();
+  if (!titulo) { notif('Informe o título','var(--gold)'); return; }
+  const btn = document.getElementById('save-prop-btn');
+  btn.textContent = '⏳ Salvando...'; btn.disabled = true;
+
+  const data = {
+    user_id: CU.id,
+    titulo,
+    tipo: document.getElementById('p-tipo').value,
+    bairro: document.getElementById('p-bairro').value,
+    cidade: document.getElementById('p-cidade').value,
+    valor: document.getElementById('p-valor').value,
+    area: document.getElementById('p-area').value,
+    quartos: document.getElementById('p-quartos').value,
+    vagas: document.getElementById('p-vagas').value,
+    status: document.getElementById('p-status').value,
+    descricao: document.getElementById('p-desc').value,
+    fotos: [...gPhotos],
+  };
+
+  let error;
+  if (editPId) {
+    ({ error } = await sb.from('properties').update(data).eq('id', editPId));
+  } else {
+    ({ error } = await sb.from('properties').insert(data));
+  }
+
+  if (error) { notif('Erro ao salvar: '+error.message,'var(--danger)'); }
+  else {
+    notif(editPId ? 'Imóvel atualizado! ✓' : 'Imóvel cadastrado! ✓');
+    await loadData();
+    closePropModal();
+    renderProps();
+  }
+  btn.textContent = 'Salvar'; btn.disabled = false;
+}
+
+async function delProp(id) {
+  if (!confirm('Excluir este imóvel?')) return;
+  await sb.from('properties').delete().eq('id', id);
+  notif('Imóvel removido','var(--danger)');
+  await loadData();
+  renderProps();
+}
+
+// ── GENERATOR ──────────────────────────────────────────────────────────────
+function populateGenSel() {
+  const sel = document.getElementById('gen-prop');
+  sel.innerHTML = `<option value="">— escolha um imóvel —</option>` +
+    props.map(p => `<option value="${p.id}">${p.titulo} – ${p.bairro}</option>`).join('');
+}
+function selPlat(e, v) { document.querySelectorAll('.pbtn').forEach(b=>b.classList.remove('sel')); e.classList.add('sel'); selPlatVal=v; }
+function selToneBtn(e, v) { document.querySelectorAll('.tbtn').forEach(b=>b.classList.remove('sel')); e.classList.add('sel'); selToneVal=v; }
+
+async function generatePost() {
+  const sid = document.getElementById('gen-prop').value;
+  if (!sid) { notif('Selecione um imóvel','var(--gold)'); return; }
+  const p = props.find(x => x.id === sid);
+  const out = document.getElementById('gen-output');
+  out.innerHTML = `<div class="ldots"><span></span><span></span><span></span></div>`;
+  out.className = 'pout';
+  document.getElementById('copy-btn').disabled = true;
+  document.getElementById('gen-btn').textContent = '⏳ Gerando...';
+  document.getElementById('gen-btn').disabled = true;
+
+  try {
+    // Chama Edge Function diretamente
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/generate-post`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'apikey': SUPABASE_ANON_KEY,
+      },
+      body: JSON.stringify({ platform: selPlatVal, tone: selToneVal, property: p })
+    });
+
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const text = data.text || 'Erro ao gerar.';
+    out.textContent = text;
+    out.className = 'pout filled';
+    document.getElementById('copy-btn').disabled = false;
+    notif('Post gerado! ✨');
+
+    // Salvar post gerado no banco
+    await sb.from('posts_generated').insert({
+      user_id: CU.id,
+      property_id: sid,
+      platform: selPlatVal,
+      tone: selToneVal,
+      content: text
+    });
+  } catch(e) {
+    out.textContent = 'Erro ao gerar. Verifique sua conexão e tente novamente.';
+    notif('Erro ao gerar post','var(--danger)');
+  }
+  document.getElementById('gen-btn').textContent = '✨ Gerar com IA';
+  document.getElementById('gen-btn').disabled = false;
+}
+
+function copyPost() {
+  navigator.clipboard.writeText(document.getElementById('gen-output').textContent)
+    .then(() => notif('Copiado! 📋'));
+}
+
+// ── LEADS ──────────────────────────────────────────────────────────────────
+function renderLeads() {
+  const c = {N:0,Ng:0,F:0};
+  leads.forEach(l => { if(l.status==='Novo')c.N++; else if(['Em contato','Proposta','Aguardando'].includes(l.status))c.Ng++; else if(l.status==='Fechado')c.F++; });
+  document.getElementById('lead-metrics').innerHTML = [
+    {l:'Total',v:leads.length,c:'var(--text)'},{l:'Novos',v:c.N,c:'var(--green)'},
+    {l:'Negociação',v:c.Ng,c:'#1a73e8'},{l:'Fechados',v:c.F,c:'var(--gold)'}
+  ].map(m=>`<div class="akpi"><div style="font-family:'Playfair Display',serif;font-weight:700;font-size:22px;color:${m.c};">${m.v}</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">${m.l}</div></div>`).join('');
+
+  document.getElementById('leads-list').innerHTML = leads.map(l =>
+    `<div class="litem"><div class="lav" style="background:${agrad(l.nome)};">${inits(l.nome)}</div>
+    <div style="flex:1;min-width:0;"><div style="font-size:13px;font-weight:600;">${l.nome}</div>
+    <div style="font-size:11.5px;color:var(--muted);">${l.telefone} · ${l.origem}</div>
+    <div style="font-size:11.5px;color:var(--muted);">${l.interesse}</div></div>
+    <div style="display:flex;flex-direction:column;align-items:flex-end;gap:5px;">
+      <span class="badge ${sBadge(l.status)}">${l.status}</span>
+      <button onclick="delLead('${l.id}')" class="btn btn-d btn-sm" style="padding:3px 8px;font-size:10px;">✕</button>
+    </div></div>`
+  ).join('') || `<div style="text-align:center;padding:28px;color:var(--muted);font-size:13px;">Nenhum lead cadastrado</div>`;
+}
+
+function openLeadModal() { document.getElementById('lead-modal').classList.add('open'); }
+function closeLeadModal() { document.getElementById('lead-modal').classList.remove('open'); }
+
+async function saveLead() {
+  const nome = document.getElementById('l-nome').value.trim();
+  if (!nome) { notif('Informe o nome','var(--gold)'); return; }
+  const btn = document.getElementById('save-lead-btn');
+  btn.textContent = '⏳ Salvando...'; btn.disabled = true;
+
+  const { error } = await sb.from('leads').insert({
+    user_id: CU.id,
+    nome,
+    telefone: document.getElementById('l-tel').value,
+    interesse: document.getElementById('l-interesse').value,
+    status: 'Novo',
+    origem: document.getElementById('l-origem').value,
+    observacoes: document.getElementById('l-obs').value,
+  });
+
+  if (error) { notif('Erro ao salvar','var(--danger)'); }
+  else {
+    notif('Lead cadastrado! ✓');
+    await loadData();
+    closeLeadModal();
+    renderLeads();
+    ['l-nome','l-tel','l-interesse','l-obs'].forEach(i => document.getElementById(i).value='');
+  }
+  btn.textContent = 'Salvar'; btn.disabled = false;
+}
+
+async function delLead(id) {
+  if (!confirm('Remover lead?')) return;
+  await sb.from('leads').delete().eq('id', id);
+  notif('Lead removido','var(--danger)');
+  await loadData();
+  renderLeads();
+}
+
+// ── SETTINGS ───────────────────────────────────────────────────────────────
+async function saveSettings() {
+  const { error } = await sb.from('profiles').update({
+    name: document.getElementById('cfg-name').value,
+    phone: document.getElementById('cfg-phone').value,
+    agency: document.getElementById('cfg-agency').value,
+    instagram: document.getElementById('cfg-ig').value,
+    linkedin: document.getElementById('cfg-li').value,
+  }).eq('id', CU.id);
+
+  if (error) { notif('Erro ao salvar','var(--danger)'); return; }
+  CU.name = document.getElementById('cfg-name').value;
+  document.getElementById('user-av').textContent = inits(CU.name);
+  notif('Configurações salvas! ✓');
+}
+
+// ── ADMIN ──────────────────────────────────────────────────────────────────
+function setAdminTab(t) {
+  ['users','payments','recebimento'].forEach(x => document.getElementById(`admin-tab-${x}`).style.display=x===t?'block':'none');
+  document.querySelectorAll('.atab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab===t));
+}
+
+async function loadAdmin() {
+  if (!isOwner(CU)) return;
+  const [{ data: users }, { data: pays }, { data: stats }] = await Promise.all([
+    sb.from('profiles').select('*').order('created_at'),
+    sb.from('payments').select('*').order('created_at', { ascending: false }),
+    sb.from('admin_stats').select('*').single()
+  ]);
+
+  const mrr = (pays||[]).filter(p=>p.status==='approved').reduce((s,p)=>s+Number(p.amount||0),0);
+
+  document.getElementById('admin-kpis').innerHTML = [
+    {l:'Usuários',v:(users||[]).filter(u=>u.role!=='owner').length,c:'var(--text)'},
+    {l:'MRR',v:`R$${mrr.toFixed(0)}`,c:'var(--green)'},
+    {l:'Pendentes',v:(pays||[]).filter(p=>p.status==='pending').length,c:'var(--gold)'},
+    {l:'Bloqueados',v:(users||[]).filter(u=>u.blocked).length,c:'var(--danger)'}
+  ].map(m=>`<div class="akpi"><div style="font-family:'Playfair Display',serif;font-weight:700;font-size:20px;color:${m.c};">${m.v}</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">${m.l}</div></div>`).join('');
+
+  document.getElementById('admin-tab-users').innerHTML = `
+    <div class="card" style="padding:0 14px;">
+      ${(users||[]).map(u=>`
+        <div style="display:flex;align-items:center;gap:10px;padding:11px 0;border-bottom:1px solid var(--border);opacity:${u.blocked?.5:1};">
+          <div class="lav" style="background:${u.role==='owner'?'linear-gradient(135deg,var(--gold),var(--gold2))':agrad(u.name||u.email)};width:36px;height:36px;">${inits(u.name||u.email)}</div>
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:13px;font-weight:600;">${u.name||'—'} ${u.role==='owner'?'<span style="background:var(--gold-light);color:var(--gold);border-radius:4px;padding:1px 6px;font-size:10px;font-weight:700;">👑</span>':''}</div>
+            <div style="font-size:11.5px;color:var(--muted);">${u.email} · ${u.plan}</div>
+          </div>
+          ${u.role!=='owner'?`<button onclick="adminToggleBlock('${u.id}',${!u.blocked})" class="btn btn-sm ${u.blocked?'btn-s':'btn-d'}" style="padding:5px 10px;font-size:11px;">${u.blocked?'Ativar':'Bloquear'}</button>`:''}
+        </div>`).join('')}
+    </div>`;
+
+  document.getElementById('admin-tab-payments').innerHTML = `
+    <div class="card" style="padding:0 14px;">
+      ${(pays||[]).length ? (pays||[]).map(p=>`
+        <div style="display:flex;align-items:center;gap:10px;padding:11px 0;border-bottom:1px solid var(--border);">
+          <div style="flex:1;"><div style="font-size:13px;font-weight:600;">${p.user_id?.slice(0,8)||'—'}</div><div style="font-size:11.5px;color:var(--muted);">${p.plan} · ${new Date(p.created_at).toLocaleDateString('pt-BR')}</div></div>
+          <div style="font-family:'Playfair Display',serif;font-weight:700;font-size:15px;color:${p.status==='approved'?'var(--green)':p.status==='pending'?'var(--gold)':'var(--danger)'};">R$ ${p.amount}</div>
+        </div>`).join('') : '<div style="text-align:center;padding:22px;color:var(--muted);font-size:13px;">Nenhum pagamento</div>'}
+    </div>`;
+
+  const cfg = JSON.parse(localStorage.getItem('pay_config')||'{}');
+  document.getElementById('admin-tab-recebimento').innerHTML = `
+    <div class="card" style="background:var(--green-light);border-color:var(--border2);margin-bottom:12px;">
+      <div style="font-size:13px;color:var(--green);line-height:1.6;">💡 Configure seus métodos de recebimento. Esses dados serão exibidos aos assinantes.</div>
+    </div>
+    ${['pix','banco','mp','ps','pp'].map(id=>{
+      const ic={pix:'⚡',banco:'🏦',mp:'🛒',ps:'💳',pp:'🌐'}, tl={pix:'Pix',banco:'Transferência',mp:'Mercado Pago',ps:'PagSeguro',pp:'PayPal'}, ac=cfg[`${id}_ativo`];
+      return `<div class="card" style="margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <div style="display:flex;align-items:center;gap:10px;"><div style="width:38px;height:38px;border-radius:9px;background:${ac?'var(--green-light)':'var(--off)'};display:flex;align-items:center;justify-content:center;font-size:19px;">${ic[id]}</div><div style="font-weight:600;font-size:13.5px;">${tl[id]}</div></div>
+          <label class="tgl"><input type="checkbox" id="pay-${id}-ativo" ${ac?'checked':''} onchange="togglePayCard('${id}')"><span class="tgl-sl"></span></label>
+        </div>
+        <div id="payfields-${id}" style="display:${ac?'block':'none'};margin-top:13px;padding-top:11px;border-top:1px solid var(--border);">
+          <div class="fg"><label>Dados</label><input type="text" id="pay-${id}-val" value="${cfg[id+'_val']||''}" placeholder="Chave, email ou conta"></div>
+        </div>
+      </div>`;}).join('')}
+    <button class="btn btn-p btn-fw" onclick="savePayConfig()" style="margin-top:4px;">💾 Salvar</button>`;
+
+  setAdminTab('users');
+}
+
+async function adminToggleBlock(userId, block) {
+  await sb.from('profiles').update({ blocked: block }).eq('id', userId);
+  notif(block ? 'Usuário bloqueado' : 'Usuário ativado', block ? 'var(--danger)' : 'var(--green)');
+  loadAdmin();
+}
+
+function togglePayCard(id) { document.getElementById(`payfields-${id}`).style.display=document.getElementById(`pay-${id}-ativo`).checked?'block':'none'; }
+function savePayConfig() {
+  const cfg={};
+  ['pix','banco','mp','ps','pp'].forEach(id=>{cfg[`${id}_ativo`]=document.getElementById(`pay-${id}-ativo`)?.checked||false;cfg[`${id}_val`]=document.getElementById(`pay-${id}-val`)?.value||'';});
+  localStorage.setItem('pay_config',JSON.stringify(cfg));
+  notif('Recebimento salvo! 💾');
+}
+
+// ── PWA MANIFEST ───────────────────────────────────────────────────────────
+const md={name:'ImobPost AI',short_name:'ImobPost',start_url:'/',display:'standalone',background_color:'#ffffff',theme_color:'#1a6b3c',icons:[{src:"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'><rect width='192' height='192' rx='40' fill='%231a6b3c'/><path d='M30 96l66-50 66 50v70a8 8 0 01-8 8H38a8 8 0 01-8-8z' fill='%23c9a84c'/><rect x='72' y='110' width='48' height='54' rx='4' fill='rgba(255,255,255,.35)'/></svg>",sizes:'192x192',type:'image/svg+xml'}]};
+document.getElementById('manifest-link').href=URL.createObjectURL(new Blob([JSON.stringify(md)],{type:'application/manifest+json'}));
+
+// ── BOOT ───────────────────────────────────────────────────────────────────
+window.addEventListener('DOMContentLoaded', async () => {
+  // Escuta mudanças de auth
+  sb.auth.onAuthStateChange(async (event, session) => {
+    if (event === 'SIGNED_IN' && session?.user) {
+      await bootApp(session.user);
+    } else if (event === 'SIGNED_OUT') {
+      document.getElementById('app').style.display = 'none';
+      document.getElementById('landing-screen').style.display = 'block';
+    }
+  });
+
+  setTimeout(async () => {
+    document.getElementById('loading').style.display = 'none';
+    const { data: { session } } = await sb.auth.getSession();
+    if (session?.user) {
+      await bootApp(session.user);
+    } else {
+      document.getElementById('landing-screen').style.display = 'block';
+    }
+  }, 800);
+});
+</script>
+
+
+</body></html>
